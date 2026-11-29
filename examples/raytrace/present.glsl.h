@@ -332,6 +332,9 @@ static inline const mgfx_shader get_present_shader(mgfx_shader_lang lang) {
 
     shader.resources[0].name = "tex0";
     shader.resources[0].binding = 0;
+    shader.resources[0].stages = MGFX_SHADER_STAGE_FRAGMENT;
+    shader.resources[0].msl_texture = 0;
+    shader.resources[0].msl_sampler = 0;
     shader.resources[0].type = MGFX_SHADER_RESOURCE_TYPE_SAMPLED_IMAGE;
     return shader;
 }

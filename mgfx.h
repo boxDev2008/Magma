@@ -409,6 +409,14 @@ extern "C" {
         MGFX_SHADER_RESOURCE_TYPE_STORAGE_BUFFER
     };
 
+    typedef uint8_t mgfx_shader_stage_flags;
+    enum
+    {
+        MGFX_SHADER_STAGE_VERTEX = 1 << 0,
+        MGFX_SHADER_STAGE_FRAGMENT = 1 << 1,
+        MGFX_SHADER_STAGE_COMPUTE = 1 << 2
+    };
+
     typedef struct
     {
         struct
@@ -416,6 +424,8 @@ extern "C" {
             const char *name;
             int32_t binding;
             uint32_t size;
+            mgfx_shader_stage_flags stages;
+            uint8_t msl_buffer;
         }
         uniform_blocks[MGFX_MAX_BINDABLE_UNIFORMS];
         
@@ -424,9 +434,15 @@ extern "C" {
             const char *name;
             int32_t binding;
             mgfx_shader_resource_type type;
+            mgfx_shader_stage_flags stages;
+            uint8_t msl_buffer;
+            uint8_t msl_texture;
+            uint8_t msl_sampler;
         }
         resources[MGFX_MAX_BINDABLE_SHADER_RESOURCES];
         
+        uint32_t group_size[3];
+
         mgfx_shader_source vertex;
         mgfx_shader_source fragment;
         mgfx_shader_source compute;
@@ -1216,10 +1232,6 @@ mgfx_d3d11_context;
 
 #ifndef MGFX_METAL_ENTRY_POINT
 #define MGFX_METAL_ENTRY_POINT "main0"
-#endif
-
-#ifndef MGFX_METAL_MAX_SHADER_ARGUMENTS
-#define MGFX_METAL_MAX_SHADER_ARGUMENTS 64
 #endif
 
 typedef struct
@@ -7463,212 +7475,42 @@ static void mgfx_metal_destroy_sampler(mgfx_metal_sampler *sampler)
     free(sampler);
 }
 
-typedef struct
+static void mgfx_metal_build_slots(const mgfx_shader *shader, mgfx_shader_stage_flags stage, mgfx_metal_stage_slots *slots)
 {
-    const char *type;
-    size_t type_length;
-    const char *name;
-    size_t name_length;
-    char kind;
-    int8_t index;
-}
-mgfx_metal_shader_argument;
-
-static inline bool mgfx_metal_is_identifier(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-
-static const char *mgfx_metal_find(const char *begin, const char *end, const char *needle)
-{
-    const size_t length = strlen(needle);
-    for (const char *cursor = begin; cursor + length <= end; cursor++)
-    {
-        if (strncmp(cursor, needle, length) == 0)
-            return cursor;
-    }
-    return NULL;
-}
-
-static bool mgfx_metal_parse_shader_argument(const char *begin, const char *end, mgfx_metal_shader_argument *argument)
-{
-    static const struct
-    {
-        const char *tag;
-        char kind;
-    }
-    tags[] = {
-        { "[[buffer(", 'b' },
-        { "[[texture(", 't' },
-        { "[[sampler(", 's' }
-    };
-
-    const char *attribute = NULL;
-    for (uint32_t i = 0; i < sizeof(tags) / sizeof(tags[0]) && !attribute; i++)
-    {
-        attribute = mgfx_metal_find(begin, end, tags[i].tag);
-        if (attribute)
-        {
-            argument->kind = tags[i].kind;
-            argument->index = (int8_t)atoi(attribute + strlen(tags[i].tag));
-        }
-    }
-
-    if (!attribute)
-        return false;
-
-    const char *cursor = attribute;
-    while (cursor > begin && !mgfx_metal_is_identifier(cursor[-1]))
-        cursor--;
-    const char *name_end = cursor;
-    while (cursor > begin && mgfx_metal_is_identifier(cursor[-1]))
-        cursor--;
-    argument->name = cursor;
-    argument->name_length = (size_t)(name_end - cursor);
-
-    while (cursor > begin && (cursor[-1] == ' ' || cursor[-1] == '&' || cursor[-1] == '*'))
-        cursor--;
-    const char *type_end = cursor;
-    while (cursor > begin && mgfx_metal_is_identifier(cursor[-1]))
-        cursor--;
-    argument->type = cursor;
-    argument->type_length = (size_t)(type_end - cursor);
-
-    return argument->name_length > 0;
-}
-
-static int32_t mgfx_metal_parse_shader_arguments(const char *text, mgfx_metal_shader_argument *arguments, int32_t capacity)
-{
-    const char *cursor = strstr(text, MGFX_METAL_ENTRY_POINT "(");
-    if (!cursor)
-        return -1;
-
-    cursor += strlen(MGFX_METAL_ENTRY_POINT "(");
-
-    int32_t count = 0;
-    int32_t depth = 0;
-    const char *start = cursor;
-
-    for (; *cursor; cursor++)
-    {
-        const char c = *cursor;
-
-        if (c == '(' || c == '<' || c == '[')
-        {
-            depth++;
-            continue;
-        }
-
-        if ((c == ')' || c == '>' || c == ']') && depth > 0)
-        {
-            depth--;
-            continue;
-        }
-
-        if (c != ',' && c != ')')
-            continue;
-
-        if (count < capacity && mgfx_metal_parse_shader_argument(start, cursor, &arguments[count]))
-            count++;
-
-        if (c == ')')
-            break;
-
-        start = cursor + 1;
-    }
-
-    return count;
-}
-
-static bool mgfx_metal_name_matches(const char *text, size_t length, const char *name, const char *suffix)
-{
-    const size_t name_length = strlen(name);
-    const size_t suffix_length = strlen(suffix);
-
-    return length == name_length + suffix_length &&
-        strncmp(text, name, name_length) == 0 &&
-        strncmp(text + name_length, suffix, suffix_length) == 0;
-}
-
-static int8_t mgfx_metal_find_slot(const mgfx_metal_shader_argument *arguments, int32_t count, char kind, const char *name, const char *suffix)
-{
-    for (int32_t i = 0; i < count; i++)
-    {
-        const mgfx_metal_shader_argument *argument = &arguments[i];
-        if (argument->kind != kind)
-            continue;
-
-        if (mgfx_metal_name_matches(argument->name, argument->name_length, name, suffix) ||
-            (kind == 'b' && mgfx_metal_name_matches(argument->type, argument->type_length, name, suffix)))
-            return argument->index;
-    }
-    return -1;
-}
-
-static void mgfx_metal_build_slots(const mgfx_shader *shader, const char *text, mgfx_metal_stage_slots *slots)
-{
-    for (int8_t i = 0; i < MGFX_MAX_BINDABLE_UNIFORMS; i++)
-        slots->uniforms[i] = i;
-
-    for (int8_t i = 0; i < MGFX_MAX_BINDABLE_SHADER_RESOURCES; i++)
-    {
-        slots->storage_buffers[i] = MGFX_MAX_BINDABLE_UNIFORMS + i;
-        slots->sampled_textures[i] = i;
-        slots->samplers[i] = i;
-        slots->storage_textures[i] = i;
-    }
-
-    mgfx_metal_shader_argument arguments[MGFX_METAL_MAX_SHADER_ARGUMENTS];
-    const int32_t count = mgfx_metal_parse_shader_arguments(text, arguments, MGFX_METAL_MAX_SHADER_ARGUMENTS);
-    if (count < 0)
-        return;
+    memset(slots, -1, sizeof(*slots));
 
     for (uint32_t i = 0; i < MGFX_MAX_BINDABLE_UNIFORMS && shader->uniform_blocks[i].size; i++)
     {
-        const char *name = shader->uniform_blocks[i].name;
         const int32_t binding = shader->uniform_blocks[i].binding;
         MGFX_ASSERT(binding >= 0 && binding < MGFX_MAX_BINDABLE_UNIFORMS, "Uniform block binding out of range.");
 
-        if (name)
-            slots->uniforms[binding] = mgfx_metal_find_slot(arguments, count, 'b', name, "");
+        if (shader->uniform_blocks[i].stages & stage)
+            slots->uniforms[binding] = (int8_t)shader->uniform_blocks[i].msl_buffer;
     }
 
-    for (uint32_t i = 0; i < MGFX_MAX_BINDABLE_SHADER_RESOURCES; i++)
+    for (uint32_t i = 0; i < MGFX_MAX_BINDABLE_SHADER_RESOURCES && shader->resources[i].name; i++)
     {
-        const char *name = shader->resources[i].name;
         const int32_t binding = shader->resources[i].binding;
-        if (!name)
-            continue;
-
         MGFX_ASSERT(binding >= 0 && binding < MGFX_MAX_BINDABLE_SHADER_RESOURCES, "Shader resource binding out of range.");
+
+        if (!(shader->resources[i].stages & stage))
+            continue;
 
         switch (shader->resources[i].type)
         {
             case MGFX_SHADER_RESOURCE_TYPE_STORAGE_BUFFER:
-                slots->storage_buffers[binding] = mgfx_metal_find_slot(arguments, count, 'b', name, "");
+                MGFX_ASSERT(shader->resources[i].msl_buffer != MGFX_METAL_VERTEX_BUFFER_INDEX, "Storage buffer slot collides with the Metal vertex buffer slot.");
+                slots->storage_buffers[binding] = (int8_t)shader->resources[i].msl_buffer;
                 break;
             case MGFX_SHADER_RESOURCE_TYPE_SAMPLED_IMAGE:
-                slots->sampled_textures[binding] = mgfx_metal_find_slot(arguments, count, 't', name, "");
-                slots->samplers[binding] = mgfx_metal_find_slot(arguments, count, 's', name, "Smplr");
+                slots->sampled_textures[binding] = (int8_t)shader->resources[i].msl_texture;
+                slots->samplers[binding] = (int8_t)shader->resources[i].msl_sampler;
                 break;
             case MGFX_SHADER_RESOURCE_TYPE_STORAGE_IMAGE:
-                slots->storage_textures[binding] = mgfx_metal_find_slot(arguments, count, 't', name, "");
+                slots->storage_textures[binding] = (int8_t)shader->resources[i].msl_texture;
                 break;
         }
     }
-}
-
-static MTLSize mgfx_metal_parse_group_size(const char *text)
-{
-    unsigned int x = 1, y = 1, z = 1;
-
-    const char *found = strstr(text, "gl_WorkGroupSize");
-    if (found)
-        found = strstr(found, "uint3(");
-    if (found)
-        sscanf(found, "uint3(%uu, %uu, %uu)", &x, &y, &z);
-
-    return MTLSizeMake(x, y, z);
 }
 
 static char *mgfx_metal_source_text(const mgfx_shader_source *source)
@@ -7712,8 +7554,10 @@ static void mgfx_metal_fill_compute_pipeline(mgfx_metal_pipeline *pipeline, cons
     pipeline->compute_state = [mgfx_ctx.metal.device newComputePipelineStateWithFunction:function error:&error];
     mgfx_metal_check(pipeline->compute_state, error, "Failed to create Metal compute pipeline.");
 
-    mgfx_metal_build_slots(&create_info->shader, text, &pipeline->compute_slots);
-    pipeline->group_size = mgfx_metal_parse_group_size(text);
+    const uint32_t *group_size = create_info->shader.group_size;
+    MGFX_ASSERT(group_size[0] && group_size[1] && group_size[2], "Compute shader is missing its group size; regenerate it with magma-shdc.");
+    mgfx_metal_build_slots(&create_info->shader, MGFX_SHADER_STAGE_COMPUTE, &pipeline->compute_slots);
+    pipeline->group_size = MTLSizeMake(group_size[0], group_size[1], group_size[2]);
     pipeline->type = MGFX_METAL_PIPELINE_TYPE_COMPUTE;
 
     [function release];
@@ -7806,8 +7650,8 @@ static void mgfx_metal_fill_graphics_pipeline(mgfx_metal_pipeline *pipeline, con
     pipeline->depth_stencil_state = [metal->device newDepthStencilStateWithDescriptor:depth_descriptor];
     [depth_descriptor release];
 
-    mgfx_metal_build_slots(&create_info->shader, vertex_text, &pipeline->vertex_slots);
-    mgfx_metal_build_slots(&create_info->shader, fragment_text, &pipeline->fragment_slots);
+    mgfx_metal_build_slots(&create_info->shader, MGFX_SHADER_STAGE_VERTEX, &pipeline->vertex_slots);
+    mgfx_metal_build_slots(&create_info->shader, MGFX_SHADER_STAGE_FRAGMENT, &pipeline->fragment_slots);
 
     pipeline->primitive_type = mgfx_metal_get_primitive_type(create_info->primitive_topology);
     pipeline->cull_mode = mgfx_metal_get_cull_mode(create_info->cull_mode);

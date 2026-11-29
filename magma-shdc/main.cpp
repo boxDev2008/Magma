@@ -77,29 +77,94 @@ enum class ShaderResourceType : uint8_t
     StorageBuffer
 };
 
+enum
+{
+    STAGE_VERTEX = 1 << 0,
+    STAGE_FRAGMENT = 1 << 1,
+    STAGE_COMPUTE = 1 << 2
+};
+
+// Metal buffer slot reserved by mgfx for the vertex buffer (MGFX_METAL_VERTEX_BUFFER_INDEX).
+static constexpr uint32_t MSL_VERTEX_BUFFER_SLOT = 30;
+static constexpr uint32_t MSL_MAX_SAMPLER_SLOTS = 16;
+
 struct ShaderResources
 {
     struct UniformBlock
     {
         std::string name;
-        uint32_t binding;
         uint32_t size;
-
-        bool operator<(const UniformBlock &other) const { return binding < other.binding; }
+        uint32_t stages = 0;
+        uint32_t msl_buffer = 0;
     };
 
     struct Resource
     {
         std::string name;
-        uint32_t binding;
         ShaderResourceType type;
-
-        bool operator<(const Resource &other) const { return binding < other.binding; }
+        uint32_t stages = 0;
+        uint32_t msl_buffer = 0;
+        uint32_t msl_texture = 0;
+        uint32_t msl_sampler = 0;
     };
 
-    std::set<UniformBlock> uniform_blocks;
-    std::set<Resource> resources;
+    // Keyed by binding. Uniform blocks live in descriptor set 0, everything else in set 1.
+    std::map<uint32_t, UniformBlock> uniform_blocks;
+    std::map<uint32_t, Resource> resources;
+    uint32_t group_size[3] = { 1, 1, 1 };
+
+    // Every resource gets a fixed Metal slot here so the runtime never has to inspect MSL.
+    // Buffers are packed (uniform blocks first, then storage buffers), textures and samplers
+    // use the binding directly since bindings are unique within set 1.
+    bool assign_msl_slots()
+    {
+        uint32_t next_buffer = 0;
+        for (auto &[binding, ub] : uniform_blocks)
+            ub.msl_buffer = next_buffer++;
+
+        for (auto &[binding, res] : resources)
+        {
+            switch (res.type)
+            {
+            case ShaderResourceType::StorageBuffer:
+                res.msl_buffer = next_buffer++;
+                break;
+            case ShaderResourceType::SampledImage:
+                res.msl_texture = binding;
+                res.msl_sampler = binding;
+                if (binding >= MSL_MAX_SAMPLER_SLOTS)
+                {
+                    std::cerr << "Error: Sampled image '" << res.name << "' binding " << binding
+                              << " exceeds the Metal sampler slot limit (" << MSL_MAX_SAMPLER_SLOTS << ")\n";
+                    return false;
+                }
+                break;
+            case ShaderResourceType::StorageImage:
+                res.msl_texture = binding;
+                break;
+            }
+        }
+
+        if (next_buffer > MSL_VERTEX_BUFFER_SLOT)
+        {
+            std::cerr << "Error: Too many uniform/storage buffers for Metal (" << next_buffer
+                      << ", max " << MSL_VERTEX_BUFFER_SLOT << ")\n";
+            return false;
+        }
+        return true;
+    }
 };
+
+static uint32_t stage_bit(EShLanguage stage)
+{
+    switch (stage)
+    {
+    case EShLangVertex: return STAGE_VERTEX;
+    case EShLangFragment: return STAGE_FRAGMENT;
+    case EShLangCompute: return STAGE_COMPUTE;
+    default: return 0;
+    }
+}
 
 class ShaderParser
 {
@@ -343,6 +408,13 @@ private:
         
         CompilerGLSL comp(spirv_in);
         spirv_cross::ShaderResources resources = comp.get_shader_resources();
+        const uint32_t stage_mask = stage_bit(stage.stage);
+
+        if (comp.get_execution_model() == spv::ExecutionModelGLCompute)
+        {
+            for (uint32_t i = 0; i < 3; i++)
+                resources_out.group_size[i] = comp.get_execution_mode_argument(spv::ExecutionModeLocalSize, i);
+        }
 
         for (const auto &ub : resources.uniform_buffers)
         {
@@ -351,26 +423,35 @@ private:
             const spirv_cross::SPIRType &type = comp.get_type(ub.base_type_id);
             const uint32_t size = static_cast<uint32_t>(comp.get_declared_struct_size(type));
 
-            if (!resources_out.uniform_blocks.insert({ ub.name, binding, size }).second)
+            // The same block may be used by several stages; it must agree on name and size.
+            auto [it, inserted] = resources_out.uniform_blocks.try_emplace(binding, ::ShaderResources::UniformBlock{ ub.name, size });
+            if (!inserted && (it->second.name != ub.name || it->second.size != size))
             {
                 std::cerr << "Error: Uniform block '" << ub.name
                            << "' has binding " << binding
-                           << " which collides with another uniform block\n";
+                           << " which collides with uniform block '" << it->second.name << "'\n";
                 return false;
             }
+            it->second.stages |= stage_mask;
 
             comp.set_decoration(ub.id, spv::DecorationDescriptorSet, 0);
         }
 
         auto insert_resource = [&](uint32_t id, const std::string &name, uint32_t binding, ShaderResourceType type) -> bool
         {
-            if (!resources_out.resources.insert({ name, binding, type }).second)
+            ::ShaderResources::Resource res;
+            res.name = name;
+            res.type = type;
+
+            auto [it, inserted] = resources_out.resources.try_emplace(binding, res);
+            if (!inserted && (it->second.name != name || it->second.type != type))
             {
                 std::cerr << "Error: Resource '" << name
                            << "' has binding " << binding
-                           << " which collides with another resource in set 1\n";
+                           << " which collides with resource '" << it->second.name << "' in set 1\n";
                 return false;
             }
+            it->second.stages |= stage_mask;
 
             comp.set_decoration(id, spv::DecorationDescriptorSet, 1);
             return true;
@@ -459,7 +540,7 @@ public:
         return compiler.compile();
     }
 
-    static std::string to_msl(const std::vector<uint32_t> &spirv, const CompileOptions &opts)
+    static std::string to_msl(const std::vector<uint32_t> &spirv, const CompileOptions &opts, const ShaderResources &program_resources)
     {
         spirv_cross::CompilerMSL compiler(spirv);
 
@@ -469,17 +550,37 @@ public:
         compiler.set_common_options(common_opts);
         compiler.add_header_line("#define MAGMA_MSL 1");
 
+        // Pin every resource to the slot chosen in ShaderResources::assign_msl_slots.
+        auto make_binding = [&](spirv_cross::ID id) {
+            spirv_cross::MSLResourceBinding rb;
+            rb.stage = compiler.get_execution_model();
+            rb.desc_set = compiler.get_decoration(id, spv::DecorationDescriptorSet);
+            rb.binding = compiler.get_decoration(id, spv::DecorationBinding);
+            return rb;
+        };
+
         spirv_cross::ShaderResources resources = compiler.get_shader_resources();
         for (const auto &ub : resources.uniform_buffers)
         {
-            uint32_t binding = compiler.get_decoration(ub.id, spv::DecorationBinding);
-            spirv_cross::MSLResourceBinding rb;
-            rb.stage = compiler.get_execution_model();
-            rb.desc_set = compiler.get_decoration(ub.id, spv::DecorationDescriptorSet);
-            rb.binding = binding;
-            rb.msl_buffer = binding + 1;
+            auto rb = make_binding(ub.id);
+            rb.msl_buffer = program_resources.uniform_blocks.at(rb.binding).msl_buffer;
             compiler.add_msl_resource_binding(rb);
         }
+
+        auto add_resources = [&](const auto &list) {
+            for (const auto &r : list)
+            {
+                auto rb = make_binding(r.id);
+                const auto &res = program_resources.resources.at(rb.binding);
+                rb.msl_buffer = res.msl_buffer;
+                rb.msl_texture = res.msl_texture;
+                rb.msl_sampler = res.msl_sampler;
+                compiler.add_msl_resource_binding(rb);
+            }
+        };
+        add_resources(resources.sampled_images);
+        add_resources(resources.storage_images);
+        add_resources(resources.storage_buffers);
 
         return compiler.compile();
     }
@@ -547,19 +648,28 @@ public:
         out << "    }\n\n";
 
         uint32_t i = 0;
-        for (const auto &ub : resources.uniform_blocks)
+        for (const auto &[binding, ub] : resources.uniform_blocks)
         {
             out << std::format("    shader.uniform_blocks[{}].name = \"{}\";\n",    i, ub.name);
-            out << std::format("    shader.uniform_blocks[{}].binding = {};\n",     i, ub.binding);
+            out << std::format("    shader.uniform_blocks[{}].binding = {};\n",     i, binding);
             out << std::format("    shader.uniform_blocks[{}].size = {};\n",        i, ub.size);
+            out << std::format("    shader.uniform_blocks[{}].stages = {};\n",      i, stage_flags(ub.stages));
+            out << std::format("    shader.uniform_blocks[{}].msl_buffer = {};\n",  i, ub.msl_buffer);
             ++i;
         }
 
         i = 0;
-        for (const auto &res : resources.resources)
+        for (const auto &[binding, res] : resources.resources)
         {
             out << std::format("    shader.resources[{}].name = \"{}\";\n", i, res.name);
-            out << std::format("    shader.resources[{}].binding = {};\n",  i, res.binding);
+            out << std::format("    shader.resources[{}].binding = {};\n",  i, binding);
+            out << std::format("    shader.resources[{}].stages = {};\n",   i, stage_flags(res.stages));
+            if (res.type == ShaderResourceType::StorageBuffer)
+                out << std::format("    shader.resources[{}].msl_buffer = {};\n", i, res.msl_buffer);
+            else
+                out << std::format("    shader.resources[{}].msl_texture = {};\n", i, res.msl_texture);
+            if (res.type == ShaderResourceType::SampledImage)
+                out << std::format("    shader.resources[{}].msl_sampler = {};\n", i, res.msl_sampler);
 
             std::string type;
             switch (res.type)
@@ -572,11 +682,33 @@ public:
             ++i;
         }
 
+        if (type == ShaderType::Compute)
+        {
+            for (uint32_t c = 0; c < 3; c++)
+                out << std::format("    shader.group_size[{}] = {};\n", c, resources.group_size[c]);
+        }
+
         out << "    return shader;\n";
         out << "}\n\n";
     }
 
 private:
+    static std::string stage_flags(uint32_t stages)
+    {
+        std::string result;
+        auto add = [&](uint32_t bit, const char *flag) {
+            if (!(stages & bit))
+                return;
+            if (!result.empty())
+                result += " | ";
+            result += flag;
+        };
+        add(STAGE_VERTEX, "MGFX_SHADER_STAGE_VERTEX");
+        add(STAGE_FRAGMENT, "MGFX_SHADER_STAGE_FRAGMENT");
+        add(STAGE_COMPUTE, "MGFX_SHADER_STAGE_COMPUTE");
+        return result.empty() ? "0" : result;
+    }
+
     static void write_graphics_cases(std::ostream &out, const std::string &name, uint32_t lang_flags)
     {
         auto write_case = [&](const char *api, const char *renderer) {
@@ -675,6 +807,9 @@ int main(int argc, char **argv)
                 throw std::runtime_error("SPIR-V compilation failed");
         }
 
+        if (!resources.assign_msl_slots())
+            throw std::runtime_error("Metal slot assignment failed");
+
         header << "#pragma once\n\n#include <stdint.h>\n\n";
 
         const std::string &shader_name = program.name;
@@ -711,7 +846,7 @@ int main(int argc, char **argv)
             }});
         if (lang_flags & MSL)
             langs.push_back({"msl", [&](const std::vector<uint32_t> &spirv) {
-                return CrossCompiler::to_msl(spirv, program.msl_options);
+                return CrossCompiler::to_msl(spirv, program.msl_options, resources);
             }});
 
         for (const auto &lang : langs)
@@ -749,4 +884,4 @@ int main(int argc, char **argv)
     out_file << header.str();
 
     return 0;
-}
+}
