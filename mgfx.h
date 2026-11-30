@@ -578,6 +578,7 @@ typedef struct
     VkImageView view;
     VkDeviceMemory memory;
     VkFormat format;
+    VkImageLayout shader_layout;
     uint32_t width, height, depth;
     uint32_t bpp;
     uint32_t mip_levels;
@@ -1975,7 +1976,7 @@ static void mgfx_vk_push_resource_descriptors(void)
                 image_infos[write_count] = (VkDescriptorImageInfo){
                     .sampler = binding->sampler,
                     .imageView = binding->image->view,
-                    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    .imageLayout = binding->image->shader_layout
                 };
                 writes[write_count].pImageInfo = &image_infos[write_count];
                 break;
@@ -2646,15 +2647,20 @@ static void mgfx_vk_barrier_upload(VkCommandBuffer cmd, VkImage image, VkImageLa
     {
         const bool fresh = old_layout == VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.srcAccessMask = fresh ? 0 : VK_ACCESS_SHADER_READ_BIT;
+        if (old_layout == VK_IMAGE_LAYOUT_GENERAL)
+            barrier.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         src_stage = fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     else
     {
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        const bool fresh = old_layout == VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.srcAccessMask = fresh ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (new_layout == VK_IMAGE_LAYOUT_GENERAL)
+            barrier.dstAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+        src_stage = fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
         dst_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
 
@@ -2736,12 +2742,12 @@ static void mgfx_vk_upload(mgfx_vk_image *image, const mgfx_vk_upload_region *re
     }
     vkUnmapMemory(device, staging_memory);
 
-    const VkImageLayout old_layout = image->uploaded ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+    const VkImageLayout old_layout = image->uploaded ? image->shader_layout : VK_IMAGE_LAYOUT_UNDEFINED;
 
     VkCommandBuffer cmd = mgfx_vk_begin_single_time_commands();
     mgfx_vk_barrier_upload(cmd, image->image, old_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, image->mip_levels, mgfx_vk_layer_count(image));
     vkCmdCopyBufferToImage(cmd, staging_buffer, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region_count, copies);
-    mgfx_vk_barrier_upload(cmd, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, image->mip_levels, mgfx_vk_layer_count(image));
+    mgfx_vk_barrier_upload(cmd, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, image->shader_layout, image->mip_levels, mgfx_vk_layer_count(image));
     mgfx_vk_end_single_time_commands(cmd);
 
     image->uploaded = true;
@@ -2861,6 +2867,18 @@ static mgfx_vk_image *mgfx_vk_create_image(const mgfx_image_create_info *create_
     image->shared_memory = shared;
     image->is_array = is_array;
 
+    const bool attachment = create_info->usage & (MGFX_IMAGE_USAGE_COLOR_ATTACHMENT | MGFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT);
+    image->shader_layout = (create_info->usage & MGFX_IMAGE_USAGE_STORAGE) && !attachment
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    if (image->shader_layout == VK_IMAGE_LAYOUT_GENERAL && (shared || !region_count))
+    {
+        VkCommandBuffer cmd = mgfx_vk_begin_single_time_commands();
+        mgfx_vk_barrier_upload(cmd, image->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, mip_levels, mgfx_vk_layer_count(image));
+        mgfx_vk_end_single_time_commands(cmd);
+        image->uploaded = true;
+    }
+
     if (region_count)
         mgfx_vk_upload(image, regions, region_count);
 
@@ -2971,7 +2989,7 @@ static VkDescriptorSetLayout mgfx_vk_create_pipeline_descriptor_set_layout(const
     for (; i < MGFX_MAX_BINDABLE_SHADER_RESOURCES && create_info->shader.resources[i].name; i++)
     {
         resource_bindings[i] = (VkDescriptorSetLayoutBinding) {
-            .binding = create_info->shader.resources[i].binding,
+            .binding = (uint32_t)create_info->shader.resources[i].binding,
             .descriptorType = mgfx_vk_shader_resource_to_descriptor_type(create_info->shader.resources[i].type),
             .descriptorCount = 1,
             .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT
@@ -3153,7 +3171,7 @@ static void mgfx_vk_fill_graphics_pipeline(mgfx_vk_pipeline *pipeline, const mgf
 
     VkPipelineLayoutCreateInfo pipeline_layout_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = pipeline->resource_layout ? 2 : 1,
+        .setLayoutCount = pipeline->resource_layout ? 2u : 1u,
         .pSetLayouts = set_layouts
     };
     
@@ -3204,7 +3222,7 @@ static void mgfx_vk_fill_compute_pipeline(mgfx_vk_pipeline *pipeline, const mgfx
 
     VkPipelineLayoutCreateInfo layout_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = pipeline->resource_layout ? 2 : 1,
+        .setLayoutCount = pipeline->resource_layout ? 2u : 1u,
         .pSetLayouts = set_layouts
     };
     

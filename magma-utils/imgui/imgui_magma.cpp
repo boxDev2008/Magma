@@ -1,32 +1,70 @@
 #include "imgui_magma.h"
 
-#include <magma/core/input.h>
-#include <magma/rendering/renderer.h>
-
 #include "imgui_shader.h"
 
-const int32_t MaxVertices = (1<<16);
-const int32_t MaxIndices = MaxVertices * 3;
+#include <float.h>
+#include <string.h>
 
-struct ImGuiData
+namespace
 {
-    mg_pipeline pipeline;
+    struct BackendData
+    {
+        mgfx_pipeline pipeline = nullptr;
+        mgfx_image font = nullptr;
+        mgfx_sampler sampler = nullptr;
 
-    mg_image img;
-    mg_sampler smp;
+        mgfx_buffer vb = nullptr;
+        mgfx_buffer ib = nullptr;
+        size_t vb_capacity = 0;     // in vertices
+        size_t ib_capacity = 0;     // in indices
 
-    mg_buffer vb;
-    mg_buffer ib;
+        ImVector<ImDrawVert> vertices;
+        ImVector<ImDrawIdx> indices;
+    };
 
-    uint32_t vb_offset;
-    uint32_t ib_offset;
+    BackendData *bd = nullptr;
 
-    ImDrawVert vertices[MaxVertices];
-    ImDrawIdx indices[MaxIndices];
+    mgfx_buffer create_buffer(mgfx_buffer_usage usage, size_t size)
+    {
+        mgfx_buffer_create_info info = {};
+        info.size = size;
+        info.usage = usage;
+        info.memory = MGFX_MEMORY_DEVICE;
+        return mgfx_create_buffer(&info);
+    }
+
+    // Grows a buffer to hold at least `needed` elements (buffer destruction is deferred by mgfx).
+    void ensure_capacity(mgfx_buffer *buffer, size_t *capacity, size_t needed, size_t element_size, mgfx_buffer_usage usage)
+    {
+        if (*buffer && needed <= *capacity)
+            return;
+        if (*buffer)
+            mgfx_destroy_buffer(*buffer);
+        *capacity = needed + needed / 2 + 1024;
+        *buffer = create_buffer(usage, *capacity * element_size);
+    }
+
+    void update_modifiers(ImGuiIO &io)
+    {
+        io.AddKeyEvent(ImGuiMod_Ctrl, mgapp_key_down(MG_KEY_LCONTROL) || mgapp_key_down(MG_KEY_RCONTROL));
+        io.AddKeyEvent(ImGuiMod_Shift, mgapp_key_down(MG_KEY_LSHIFT) || mgapp_key_down(MG_KEY_RSHIFT));
+        io.AddKeyEvent(ImGuiMod_Alt, mgapp_key_down(MG_KEY_LALT) || mgapp_key_down(MG_KEY_RALT));
+        io.AddKeyEvent(ImGuiMod_Super, mgapp_key_down(MG_KEY_LSUPER) || mgapp_key_down(MG_KEY_RSUPER));
+    }
+
+    int imgui_mouse_button(mg_mouse_button button)
+    {
+        switch (button)
+        {
+            case MG_MOUSE_BUTTON_LEFT: return 0;
+            case MG_MOUSE_BUTTON_RIGHT: return 1;
+            case MG_MOUSE_BUTTON_MIDDLE: return 2;
+            default: return -1;
+        }
+    }
 }
-*imgui_data;
 
-ImGuiKey mg_key_to_imgui_key(int key)
+ImGuiKey mg_key_to_imgui_key(mg_key key)
 {
     switch (key)
     {
@@ -55,9 +93,9 @@ ImGuiKey mg_key_to_imgui_key(int key)
         case MG_KEY_LBRACKET: return ImGuiKey_LeftBracket;
         case MG_KEY_BACKSLASH: return ImGuiKey_Backslash;
         case MG_KEY_RBRACKET: return ImGuiKey_RightBracket;
-        //case MG_KEY_GRAVE_ACCENT: return ImGuiKey_GraveAccent;
-        //case MG_KEY_CAPS_LOCK: return ImGuiKey_CapsLock;
-        //case MG_KEY_SCROLL_LOCK: return ImGuiKey_ScrollLock;
+        case MG_KEY_GRAVE: return ImGuiKey_GraveAccent;
+        case MG_KEY_CAPITAL: return ImGuiKey_CapsLock;
+        case MG_KEY_SCROLL: return ImGuiKey_ScrollLock;
         case MG_KEY_NUMLOCK: return ImGuiKey_NumLock;
         case MG_KEY_PRINT_SCREEN: return ImGuiKey_PrintScreen;
         case MG_KEY_PAUSE: return ImGuiKey_Pause;
@@ -76,7 +114,6 @@ ImGuiKey mg_key_to_imgui_key(int key)
         case MG_KEY_MULTIPLY: return ImGuiKey_KeypadMultiply;
         case MG_KEY_SUBTRACT: return ImGuiKey_KeypadSubtract;
         case MG_KEY_ADD: return ImGuiKey_KeypadAdd;
-        //case MG_KEY_ENTER: return ImGuiKey_KeypadEnter;
         case MG_KEY_NUMPAD_EQUAL: return ImGuiKey_KeypadEqual;
         case MG_KEY_LSHIFT: return ImGuiKey_LeftShift;
         case MG_KEY_LCONTROL: return ImGuiKey_LeftCtrl;
@@ -86,7 +123,7 @@ ImGuiKey mg_key_to_imgui_key(int key)
         case MG_KEY_RCONTROL: return ImGuiKey_RightCtrl;
         case MG_KEY_RALT: return ImGuiKey_RightAlt;
         case MG_KEY_RSUPER: return ImGuiKey_RightSuper;
-        //case MG_KEY_MENU: return ImGuiKey_Menu;
+        case MG_KEY_APPS: return ImGuiKey_Menu;
         case MG_KEY_0: return ImGuiKey_0;
         case MG_KEY_1: return ImGuiKey_1;
         case MG_KEY_2: return ImGuiKey_2;
@@ -151,177 +188,209 @@ ImGuiKey mg_key_to_imgui_key(int key)
     }
 }
 
-void mg_imgui_initialize(void)
+void mg_imgui_init(void)
 {
-    imgui_data = new ImGuiData;
+    IM_ASSERT(bd == nullptr && "mg_imgui_init called twice");
+    bd = IM_NEW(BackendData)();
 
-    mg_buffer_create_info vb_create_info = {
-        .size = sizeof(imgui_data->vertices),
-        .usage = MG_BUFFER_USAGE_VERTEX,
-        .access = MG_ACCESS_TYPE_GPU
-    };
-    imgui_data->vb = mgfx_create_buffer(&vb_create_info);
+    ImGuiIO &io = ImGui::GetIO();
+    io.BackendPlatformName = "mgapp";
+    io.BackendRendererName = "mgfx";
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
 
-    mg_buffer_create_info ib_create_info = {
-        .size = sizeof(imgui_data->indices),
-        .usage = MG_BUFFER_USAGE_INDEX,
-        .access = MG_ACCESS_TYPE_GPU
-    };
-    imgui_data->ib = mgfx_create_buffer(&ib_create_info);
+    ImGuiPlatformIO &platform_io = ImGui::GetPlatformIO();
+    platform_io.Platform_GetClipboardTextFn = [](ImGuiContext *) -> const char * { return mgapp_get_clipboard(); };
+    platform_io.Platform_SetClipboardTextFn = [](ImGuiContext *, const char *text) { mgapp_set_clipboard(text); };
 
-	ImGuiIO& io = ImGui::GetIO();
+    unsigned char *pixels;
+    int width, height;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
 
-    unsigned char* font_pixels;
-    int32_t font_width, font_height;
-    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_width, &font_height);
+    mgfx_image_create_info font_info = {};
+    font_info.subimages[0] = pixels;
+    font_info.format = MGFX_FORMAT_RGBA8_UNORM;
+    font_info.type = MGFX_IMAGE_TYPE_2D;
+    font_info.usage = MGFX_IMAGE_USAGE_SAMPLED;
+    font_info.width = (uint32_t)width;
+    font_info.height = (uint32_t)height;
+    bd->font = mgfx_create_image(&font_info);
+    io.Fonts->SetTexID(mg_imgui_texture(bd->font));
 
-    mg_image_create_info img_create_info = { };
-    img_create_info.format = MG_PIXEL_FORMAT_RGBA8_UNORM;
-    img_create_info.type = MG_IMAGE_TYPE_2D;
-    img_create_info.width = font_width;
-    img_create_info.height = font_height;
-    img_create_info.usage = MG_IMAGE_USAGE_COLOR_ATTACHMENT;
-    imgui_data->img = mgfx_create_image(&img_create_info);
+    mgfx_sampler_create_info sampler_info = {};
+    sampler_info.min_filter = MGFX_SAMPLER_FILTER_LINEAR;
+    sampler_info.mag_filter = MGFX_SAMPLER_FILTER_LINEAR;
+    sampler_info.address_mode_u = MGFX_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.address_mode_v = MGFX_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler_info.address_mode_w = MGFX_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    bd->sampler = mgfx_create_sampler(&sampler_info);
 
-    mg_image_update_info update_info = { };
-    update_info.width = font_width;
-    update_info.height = font_height;
-    update_info.data = font_pixels;
-    update_info.bpp = 4;
-    mgfx_update_image(imgui_data->img, &update_info);
+    // ImDrawVert: pos (float2), uv (float2), col (packed RGBA8).
+    mgfx_pipeline_create_info pipeline_info = {};
+    pipeline_info.shader = get_imgui_shader(mgfx_get_shader_lang());
+    pipeline_info.vertex_layout[0] = MGFX_VERTEX_FORMAT_FLOAT2;
+    pipeline_info.vertex_layout[1] = MGFX_VERTEX_FORMAT_FLOAT2;
+    pipeline_info.vertex_layout[2] = MGFX_VERTEX_FORMAT_UBYTE4N;
+    pipeline_info.primitive_topology = MGFX_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    pipeline_info.cull_mode = MGFX_CULL_MODE_NONE;
+    pipeline_info.color_blend.blend_enabled = true;
+    pipeline_info.color_blend.src_color_blend_factor = MGFX_BLEND_FACTOR_SRC_ALPHA;
+    pipeline_info.color_blend.dst_color_blend_factor = MGFX_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    pipeline_info.color_blend.color_blend_op = MGFX_BLEND_OP_ADD;
+    pipeline_info.color_blend.src_alpha_blend_factor = MGFX_BLEND_FACTOR_ONE;
+    pipeline_info.color_blend.dst_alpha_blend_factor = MGFX_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    pipeline_info.color_blend.alpha_blend_op = MGFX_BLEND_OP_ADD;
+    bd->pipeline = mgfx_create_pipeline(&pipeline_info);
 
-    mg_sampler_create_info smp_create_info = { };
-    smp_create_info.min_filter = MG_SAMPLER_FILTER_NEAREST;
-    smp_create_info.mag_filter = MG_SAMPLER_FILTER_NEAREST;
-    smp_create_info.address_mode_u = MG_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    smp_create_info.address_mode_v = MG_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    smp_create_info.address_mode_w = MG_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    imgui_data->smp = mgfx_create_sampler(&smp_create_info);
-
-	io.Fonts->SetTexID((ImTextureID)imgui_data->img);
-
-    mg_pipeline_create_info pipeline_create_info = {
-        .shader = get_imgui_shader(mgfx_get_type()),
-        .vertex_layout = {
-            .attributes = {
-                { .location = 0, .offset = offsetof(ImDrawVert, pos), .format = MG_VERTEX_FORMAT_FLOAT2, },
-                { .location = 1, .offset = offsetof(ImDrawVert, uv), .format = MG_VERTEX_FORMAT_FLOAT2, },
-                { .location = 2,  .offset = offsetof(ImDrawVert, col), .format = MG_VERTEX_FORMAT_UBYTE4N }
-            },
-            .stride = sizeof(ImDrawVert)
-        },
-    
-        .primitive_topology = MG_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        .polygon_mode = MG_POLYGON_MODE_FILL,
-        .cull_mode = MG_CULL_MODE_NONE,
-        .front_face = MG_FRONT_FACE_CW,
-        
-        .color_blend = {
-            .src_color_blend_factor = MG_BLEND_FACTOR_SRC_ALPHA,
-            .dst_color_blend_factor = MG_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op = MG_BLEND_OP_ADD,
-            .src_alpha_blend_factor = MG_BLEND_FACTOR_SRC_ALPHA,
-            .dst_alpha_blend_factor = MG_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op = MG_BLEND_OP_ADD,
-            .blend_enabled = true
-        }
-    };
-    
-    imgui_data->pipeline =
-        mgfx_create_pipeline(&pipeline_create_info);
+    static_assert(sizeof(ImDrawVert) == 20, "mg_imgui expects the default ImDrawVert layout");
+    static_assert(sizeof(ImDrawIdx) == 2, "mg_imgui expects 16 bit indices");
 }
 
 void mg_imgui_shutdown(void)
 {
-    mgfx_destroy_pipeline(imgui_data->pipeline);
-    mgfx_destroy_sampler(imgui_data->smp);
-    mgfx_destroy_image(imgui_data->img);
-    mgfx_destroy_buffer(imgui_data->vb);
-    mgfx_destroy_buffer(imgui_data->ib);
-    delete imgui_data;
-}
-
-void mg_imgui_draw(ImDrawData* draw_data)
-{
-    assert(draw_data);
-    if (draw_data->CmdListsCount == 0)
+    if (!bd)
         return;
 
-    imgui_data->vb_offset = 0;
-    imgui_data->ib_offset = 0;
+    mgfx_destroy_pipeline(bd->pipeline);
+    mgfx_destroy_sampler(bd->sampler);
+    mgfx_destroy_image(bd->font);
+    if (bd->vb) mgfx_destroy_buffer(bd->vb);
+    if (bd->ib) mgfx_destroy_buffer(bd->ib);
 
-	ImGuiIO &io = ImGui::GetIO();
+    ImGuiIO &io = ImGui::GetIO();
+    io.Fonts->SetTexID(0);
+    io.BackendPlatformName = nullptr;
+    io.BackendRendererName = nullptr;
+    io.BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
 
-    mgfx_bind_pipeline(imgui_data->pipeline);
+    IM_DELETE(bd);
+    bd = nullptr;
+}
 
-    struct 
+void mg_imgui_event(const mgapp_event *event)
+{
+    ImGuiIO &io = ImGui::GetIO();
+
+    switch (event->type)
     {
-        ImVec2 disp_size;
-    }
-    uniform_data;
-    uniform_data.disp_size.x = io.DisplaySize.x;
-    uniform_data.disp_size.y = io.DisplaySize.y;
-
-    mgfx_bind_uniforms(0, sizeof(uniform_data), &uniform_data);
-    mgfx_bind_vertex_buffer(imgui_data->vb);
-    mgfx_bind_index_buffer(imgui_data->ib, MG_INDEX_TYPE_UINT16);
-
-    for (int cl_index = 0; cl_index < draw_data->CmdListsCount; cl_index++)
-    {
-        const ImDrawList* cl = draw_data->CmdLists[cl_index];
-
-        int32_t i;
-        for (i = 0; i < cl->VtxBuffer.size(); i++)
+        case MGAPP_EVENT_KEY_DOWN:
+        case MGAPP_EVENT_KEY_UP:
         {
-            imgui_data->vertices[imgui_data->vb_offset] = cl->VtxBuffer[i];
-            imgui_data->vb_offset++;
+            update_modifiers(io);
+            const ImGuiKey key = mg_key_to_imgui_key(event->key);
+            if (key != ImGuiKey_None)
+                io.AddKeyEvent(key, event->type == MGAPP_EVENT_KEY_DOWN);
+            break;
         }
-
-        for (i = 0; i < cl->IdxBuffer.size(); i++)
+        case MGAPP_EVENT_CHAR:
+            if (event->codepoint >= 32 && event->codepoint != 127)
+                io.AddInputCharacter(event->codepoint);
+            break;
+        case MGAPP_EVENT_MOUSE_DOWN:
+        case MGAPP_EVENT_MOUSE_UP:
         {
-            imgui_data->indices[imgui_data->ib_offset] = cl->IdxBuffer[i];
-            imgui_data->ib_offset++;
+            const int button = imgui_mouse_button(event->mouse.button);
+            if (button >= 0)
+                io.AddMouseButtonEvent(button, event->type == MGAPP_EVENT_MOUSE_DOWN);
+            break;
         }
+        case MGAPP_EVENT_MOUSE_MOVE:
+            io.AddMousePosEvent((float)event->mouse.x, (float)event->mouse.y);
+            break;
+        case MGAPP_EVENT_MOUSE_SCROLL:
+            io.AddMouseWheelEvent(0.0f, (float)event->mouse.scroll);
+            break;
+        default:
+            break;
+    }
+}
+
+void mg_imgui_new_frame(void)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2((float)mgapp_width(), (float)mgapp_height());
+    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+
+    const float dt = mgapp_delta_time();
+    io.DeltaTime = (dt > 0.0f && dt < 1.0f) ? dt : 1.0f / 60.0f;
+
+    if (mgapp_mouse_inside())
+        io.AddMousePosEvent((float)mgapp_mouse_x(), (float)mgapp_mouse_y());
+    else if (!ImGui::IsAnyMouseDown())
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+}
+
+void mg_imgui_render(void)
+{
+    ImDrawData *draw_data = ImGui::GetDrawData();
+    if (!draw_data || draw_data->TotalVtxCount == 0 || draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f)
+        return;
+
+    // Gather all lists into one vertex and one index buffer.
+    bd->vertices.resize(draw_data->TotalVtxCount);
+    bd->indices.resize(draw_data->TotalIdxCount);
+    ImDrawVert *vtx = bd->vertices.Data;
+    ImDrawIdx *idx = bd->indices.Data;
+    for (const ImDrawList *list : draw_data->CmdLists)
+    {
+        memcpy(vtx, list->VtxBuffer.Data, list->VtxBuffer.Size * sizeof(ImDrawVert));
+        memcpy(idx, list->IdxBuffer.Data, list->IdxBuffer.Size * sizeof(ImDrawIdx));
+        vtx += list->VtxBuffer.Size;
+        idx += list->IdxBuffer.Size;
     }
 
-    mgfx_update_buffer(imgui_data->vb, sizeof(imgui_data->vertices), imgui_data->vertices);
-    mgfx_update_buffer(imgui_data->ib, sizeof(imgui_data->indices), imgui_data->indices);
+    ensure_capacity(&bd->vb, &bd->vb_capacity, (size_t)draw_data->TotalVtxCount, sizeof(ImDrawVert), MGFX_BUFFER_USAGE_VERTEX);
+    ensure_capacity(&bd->ib, &bd->ib_capacity, (size_t)draw_data->TotalIdxCount, sizeof(ImDrawIdx), MGFX_BUFFER_USAGE_INDEX);
+    mgfx_update_buffer(bd->vb, 0, bd->vertices.size_in_bytes(), bd->vertices.Data);
+    mgfx_update_buffer(bd->ib, 0, bd->indices.size_in_bytes(), bd->indices.Data);
 
-    int global_vtx_offset = 0;
-    int global_idx_offset = 0;
+    struct { float disp_size[2]; } params = { { draw_data->DisplaySize.x, draw_data->DisplaySize.y } };
 
-	ImTextureID global_tex_id = io.Fonts->TexID.GetTexID();
-	mgfx_bind_image((mg_image)global_tex_id, imgui_data->smp, 0);
-    
-    for (int cl_index = 0; cl_index < draw_data->CmdListsCount; cl_index++)
+    mgfx_bind_pipeline(bd->pipeline);
+    mgfx_bind_uniforms(0, sizeof(params), &params);
+    mgfx_bind_vertex_buffer(bd->vb);
+    mgfx_bind_index_buffer(bd->ib, MGFX_INDEX_TYPE_UINT16);
+
+    const ImVec2 clip_off = draw_data->DisplayPos;
+    const float fb_w = draw_data->DisplaySize.x, fb_h = draw_data->DisplaySize.y;
+
+    ImTextureID bound = 0;
+    uint32_t global_vtx = 0, global_idx = 0;
+
+    for (const ImDrawList *list : draw_data->CmdLists)
     {
-        const ImDrawList* cl = draw_data->CmdLists[cl_index];
-
-        int vtx_offset = global_vtx_offset;
-        for (const ImDrawCmd& pcmd : cl->CmdBuffer)
+        for (const ImDrawCmd &cmd : list->CmdBuffer)
         {
-            if (pcmd.UserCallback)
-                pcmd.UserCallback(cl, &pcmd);
-            else
+            if (cmd.UserCallback)
             {
-                int scissor_x = (int) (pcmd.ClipRect.x);
-                int scissor_y = (int) (pcmd.ClipRect.y);
-                int scissor_w = (int) (pcmd.ClipRect.z - pcmd.ClipRect.x);
-                int scissor_h = (int) (pcmd.ClipRect.w - pcmd.ClipRect.y);
-
-				const ImTextureID &tex_id = pcmd.GetTexID();
-				if (pcmd.GetTexID() != global_tex_id)
-				{
-					global_tex_id = tex_id;
-	                mgfx_bind_image((mg_image)global_tex_id, imgui_data->smp, 0);
-				}
-
-                mgfx_scissor(scissor_x, scissor_y, scissor_w, scissor_h);
-                mgfx_draw_indexed(pcmd.ElemCount, global_idx_offset, global_vtx_offset);
+                if (cmd.UserCallback != ImDrawCallback_ResetRenderState)
+                    cmd.UserCallback(list, &cmd);
+                continue;
             }
-            global_idx_offset += pcmd.ElemCount;
+
+            ImVec2 clip_min(cmd.ClipRect.x - clip_off.x, cmd.ClipRect.y - clip_off.y);
+            ImVec2 clip_max(cmd.ClipRect.z - clip_off.x, cmd.ClipRect.w - clip_off.y);
+            if (clip_min.x < 0.0f) clip_min.x = 0.0f;
+            if (clip_min.y < 0.0f) clip_min.y = 0.0f;
+            if (clip_max.x > fb_w) clip_max.x = fb_w;
+            if (clip_max.y > fb_h) clip_max.y = fb_h;
+            if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y)
+                continue;
+
+            const ImTextureID texture = cmd.GetTexID();
+            if (texture != bound)
+            {
+                mgfx_bind_sampled_image((mgfx_image)(uintptr_t)texture, bd->sampler, 0);
+                bound = texture;
+            }
+
+            mgfx_scissor((int32_t)clip_min.x, (int32_t)clip_min.y,
+                (uint32_t)(clip_max.x - clip_min.x), (uint32_t)(clip_max.y - clip_min.y));
+            mgfx_draw_indexed(cmd.ElemCount, global_idx + cmd.IdxOffset, (int32_t)(global_vtx + cmd.VtxOffset));
         }
 
-        global_vtx_offset += cl->VtxBuffer.Size;
+        global_vtx += (uint32_t)list->VtxBuffer.Size;
+        global_idx += (uint32_t)list->IdxBuffer.Size;
     }
+
+    mgfx_scissor(0, 0, (uint32_t)fb_w, (uint32_t)fb_h);
 }

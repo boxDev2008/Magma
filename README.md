@@ -240,6 +240,8 @@ See the [`examples/`](examples/) directory for full working samples.
 | Example                         | Description                                                                         |
 | ------------------------------- | ----------------------------------------------------------------------------------- |
 | [`triangle`](examples/triangle/) | Colored triangle using `mgapp.h`, `mgfx.h` and a `magma-shdc` compiled shader |
+| [`raytrace_model`](examples/raytrace_model/) | Path traced, animated glTF model (Fox): CPU skinning and per-frame BVH, compute shader traversal |
+| [`quarry`](examples/quarry/) | Path traced scene editor (Dear ImGui) for the Megascans slate quarry pack from Fab: FBX loading, thumbnails, two-level BVH. Assets not included; build with `examples/quarry/build.sh` |
 
 ---
 
