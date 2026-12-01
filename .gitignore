@@ -14,4 +14,5 @@ GNUmakefile
 *.make
 # Quarry example assets (Fab / Quixel Megascans, not redistributable)
 examples/quarry
+examples/quarry_rasterized
 examples/raytrace_model

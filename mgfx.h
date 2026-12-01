@@ -3121,8 +3121,10 @@ static void mgfx_vk_fill_graphics_pipeline(mgfx_vk_pipeline *pipeline, const mgf
         color_formats[color_attachment_count] = mgfx_vk_get_format(create_info->color_formats[color_attachment_count]);
         
         VkPipelineColorBlendAttachmentState *attachment = &color_blend_attachments[color_attachment_count];
-        attachment->colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        attachment->blendEnable = create_info->color_blend.blend_enabled;
+        *attachment = (VkPipelineColorBlendAttachmentState){
+            .blendEnable = create_info->color_blend.blend_enabled,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT
+        };
         
         if (create_info->color_blend.blend_enabled)
         {
@@ -3276,6 +3278,13 @@ void mgfx_vk_bind_pipeline(mgfx_vk_pipeline *pipeline)
     mgfx_ctx.vk.descriptor_state.dirty = false;
 }
 
+static VkImageAspectFlags mgfx_vk_depth_aspect(VkFormat format)
+{
+    const bool stencil = format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                         format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_S8_UINT;
+    return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
+
 static void mgfx_vk_transition_image_layout(VkCommandBuffer cmd, VkImage image, VkFormat format, VkImageLayout old_layout, VkImageLayout new_layout, int layer_count)
 {
     VkImageMemoryBarrier barrier = {
@@ -3306,7 +3315,7 @@ static void mgfx_vk_transition_image_layout(VkCommandBuffer cmd, VkImage image, 
     }
     else if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED && new_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
     {
-        barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        barrier.subresourceRange.aspectMask = mgfx_vk_depth_aspect(format);
         barrier.srcAccessMask = 0;
         barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
@@ -3338,7 +3347,7 @@ static void mgfx_vk_transition_image_layout(VkCommandBuffer cmd, VkImage image, 
     }
     else if (old_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
     {
-        barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        barrier.subresourceRange.aspectMask = mgfx_vk_depth_aspect(format);
         barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         src_stage = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
